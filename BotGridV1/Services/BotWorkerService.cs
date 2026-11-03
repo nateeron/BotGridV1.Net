@@ -36,11 +36,16 @@ namespace BotGridV1.Services
         private DateTime? _waitBuyTime = null; // เวลาที่เริ่มรอซื้อ (เมื่อไม่มี openSellOrders)
         private DbSetting? _currentConfig;
         private bool _pauseBuyDueToInsufficientBalance = false; // Skip buy until a sell succeeds
+        private bool _pauseBuyDueToBorrowBanned = false; // Skip buy until Binance allows borrow (error -3012)
         private bool _hasLoggedMarginLevelPause = false; // Log "Buy paused: Margin level" only once per pause
+        private DateTime _lastBorrowableCheckUtc = DateTime.MinValue;
+        private string? _borrowBanStatusMessage = null;
         private decimal? _currentBuyThreshold = null; // Current buy threshold calculated in ProcessPriceUpdateAsync
         private decimal? _isSold_Price = null;
         private bool test = false; // true  false
         private decimal? _MaxMaginLeavel_To_Stop = 1.5m;
+        private static readonly TimeSpan BorrowableCheckInterval = TimeSpan.FromMinutes(15);
+        private static readonly string[] BorrowWatchAssets = { "USDT", "USDC", "XRP", "BTC", "ETH", "BNB" };
 
         public bool IsBuyPausedDueToInsufficientBalance
         {
@@ -49,6 +54,40 @@ namespace BotGridV1.Services
                 lock (_lockObject)
                 {
                     return _pauseBuyDueToInsufficientBalance;
+                }
+            }
+        }
+
+        /// <summary>Buy paused because Binance returned -3012 Borrow is banned for this asset.</summary>
+        public bool IsBuyPausedDueToBorrowBanned
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _pauseBuyDueToBorrowBanned;
+                }
+            }
+        }
+
+        public string? BorrowBanStatusMessage
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _borrowBanStatusMessage;
+                }
+            }
+        }
+
+        public bool IsBuyPaused
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _pauseBuyDueToInsufficientBalance || _pauseBuyDueToBorrowBanned;
                 }
             }
         }
@@ -83,9 +122,21 @@ namespace BotGridV1.Services
             _logger.LogInformation("Buy pause due to insufficient balance has been manually reset.");
         }
 
+        public void ResetBuyPauseDueToBorrowBanned()
+        {
+            lock (_lockObject)
+            {
+                _pauseBuyDueToBorrowBanned = false;
+                _borrowBanStatusMessage = null;
+                _lastBorrowableCheckUtc = DateTime.MinValue;
+            }
+            _logger.LogInformation("Buy pause due to Binance borrow ban has been manually reset.");
+        }
+
         private readonly IHttpClientFactory? _httpClientFactory;
         private const string BinanceMarginBaseUrl = "https://api.binance.com";
         private const decimal MarginLevelMinForBuy = 1.4m;
+        private const int BinanceBorrowBannedErrorCode = -3012;
 
         public BotWorkerService(IServiceProvider serviceProvider, ILogger<BotWorkerService> logger, DiscordService? discordService = null, IHttpClientFactory? httpClientFactory = null)
         {
@@ -100,7 +151,14 @@ namespace BotGridV1.Services
             lock (_lockObject)
             {
                 _pauseBuyDueToInsufficientBalance = pause;
-                if (!pause) _hasLoggedMarginLevelPause = false;
+                if (!pause)
+                {
+                    _hasLoggedMarginLevelPause = false;
+                    // Manual resume also clears borrow-ban pause
+                    _pauseBuyDueToBorrowBanned = false;
+                    _borrowBanStatusMessage = null;
+                    _lastBorrowableCheckUtc = DateTime.MinValue;
+                }
             }
 
             if (pause)
@@ -525,6 +583,13 @@ namespace BotGridV1.Services
                     shouldCheckBuy = false;
                 }
 
+                // Separate pause: Binance borrow banned (-3012). Poll allAssets every 2 minutes; resume when USDT isBorrowable.
+                if (_pauseBuyDueToBorrowBanned)
+                {
+                    await PollBorrowableAndMaybeResumeAsync(config);
+                    shouldCheckBuy = false;
+                }
+
                 // Before buy: require Margin Level >= _MaxMaginLeavel_To_Stop (e.g. 2.5); else pause buy
                 if (shouldCheckBuy && config.UseMarginCross)
                 {
@@ -802,6 +867,12 @@ namespace BotGridV1.Services
                         var marginBuy = await PlaceMarginOrderAsync(config, symbol, isBuy: true, buyAmountUSD);
                         if (!marginBuy.success)
                         {
+                            if (IsBorrowBannedError(marginBuy.error))
+                            {
+                                await HandleBorrowBannedOnBuyAsync(config, symbol, marginBuy.error);
+                                return; // Do not retry — Binance borrow is banned
+                            }
+
                             if (_discordService != null)
                             {
                                 await _discordService.LogBuyNotSuccessAsync(
@@ -816,6 +887,12 @@ namespace BotGridV1.Services
                             var retry = await PlaceMarginOrderAsync(config, symbol, isBuy: true, buyAmountUSD);
                             if (!retry.success)
                             {
+                                if (IsBorrowBannedError(retry.error))
+                                {
+                                    await HandleBorrowBannedOnBuyAsync(config, symbol, retry.error);
+                                    return;
+                                }
+
                                 if (_discordService != null)
                                     await _discordService.LogBuyNotSuccessAsync(config.DisCord_Hook1, config.DisCord_Hook2, symbol, retry.error ?? "Retry failed", 1);
                                 return;
@@ -1669,6 +1746,231 @@ namespace BotGridV1.Services
             {
                 options.ApiCredentials = new ApiCredentials(config.API_KEY!, config.API_SECRET!);
             });
+        }
+
+        private static bool IsBorrowBannedError(string? errorBody)
+        {
+            return TryParseBinanceError(errorBody, out var code, out _) && code == BinanceBorrowBannedErrorCode;
+        }
+
+        private static bool TryParseBinanceError(string? errorBody, out int code, out string? msg)
+        {
+            code = 0;
+            msg = null;
+            if (string.IsNullOrWhiteSpace(errorBody))
+                return false;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(errorBody);
+                if (!doc.RootElement.TryGetProperty("code", out var codeEl))
+                    return false;
+
+                code = codeEl.ValueKind == JsonValueKind.Number
+                    ? codeEl.GetInt32()
+                    : (int.TryParse(codeEl.GetString(), out var parsed) ? parsed : 0);
+
+                if (doc.RootElement.TryGetProperty("msg", out var msgEl))
+                    msg = msgEl.GetString();
+
+                return code != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async Task HandleBorrowBannedOnBuyAsync(DbSetting config, string symbol, string? errorBody)
+        {
+            TryParseBinanceError(errorBody, out _, out var msg);
+            var reason = msg ?? "Borrow is banned for this asset.";
+            var status =
+                $"Buy paused: Binance ไม่อนุญาตให้ยืมสินทรัพย์ (error {BinanceBorrowBannedErrorCode}). " +
+                $"สาเหตุ: {reason}. ระบบจะเช็ก /sapi/v1/margin/allAssets ทุก 2 นาที และจะ Resume ซื้อเมื่อ USDT.isBorrowable = true.";
+
+            lock (_lockObject)
+            {
+                _pauseBuyDueToBorrowBanned = true;
+                _borrowBanStatusMessage = status;
+                _lastBorrowableCheckUtc = DateTime.MinValue; // allow immediate first poll on next cycle
+            }
+
+            _logger.LogWarning("{Status} Raw={Raw}", status, errorBody);
+
+            if (_discordService != null)
+            {
+                await _discordService.LogBorrowBannedAlertAsync(
+                    config.DisCord_Hook1,
+                    config.DisCord_Hook2,
+                    symbol,
+                    status,
+                    errorBody,
+                    config.Id.ToString(),
+                    resumed: false);
+            }
+        }
+
+        /// <summary>
+        /// While buy is paused due to borrow ban, poll Binance margin allAssets every 2 minutes.
+        /// Resume buy only when USDT isBorrowable == true; otherwise send a clear error status.
+        /// </summary>
+        private async Task PollBorrowableAndMaybeResumeAsync(DbSetting config)
+        {
+            var now = DateTime.UtcNow;
+            lock (_lockObject)
+            {
+                if (!_pauseBuyDueToBorrowBanned)
+                    return;
+                if (_lastBorrowableCheckUtc != DateTime.MinValue && now - _lastBorrowableCheckUtc < BorrowableCheckInterval)
+                    return;
+                _lastBorrowableCheckUtc = now;
+            }
+
+            try
+            {
+                var (ok, statuses, error) = await GetMarginAssetBorrowStatusAsync(config);
+                if (!ok || statuses == null)
+                {
+                    var failMsg =
+                        $"Buy ยัง Pause (Binance ไม่ให้ยืม): เช็ก allAssets ไม่สำเร็จ — {error ?? "unknown error"}. จะลองใหม่ใน 2 นาที.";
+                    lock (_lockObject)
+                    {
+                        _borrowBanStatusMessage = failMsg;
+                    }
+                    _logger.LogWarning(failMsg);
+                    if (_discordService != null)
+                    {
+                        await _discordService.LogBorrowBannedAlertAsync(
+                            config.DisCord_Hook1,
+                            config.DisCord_Hook2,
+                            config.SYMBOL,
+                            failMsg,
+                            null,
+                            config.Id.ToString(),
+                            resumed: false);
+                    }
+                    return;
+                }
+
+                var usdtBorrowable = statuses.TryGetValue("USDT", out var usdt) && usdt;
+                var summaryLines = BorrowWatchAssets
+                    .Select(a =>
+                    {
+                        var known = statuses.TryGetValue(a, out var b);
+                        return $"{a} isBorrowable={(known ? b.ToString() : "N/A")}";
+                    });
+                var assetSummary = string.Join(" | ", summaryLines);
+
+                if (usdtBorrowable)
+                {
+                    var resumeMsg =
+                        $"Buy resumed: Binance อนุญาตให้ยืม USDT แล้ว (USDT.isBorrowable=true). กลับไปซื้อขายปกติ. [{assetSummary}]";
+                    lock (_lockObject)
+                    {
+                        _pauseBuyDueToBorrowBanned = false;
+                        _borrowBanStatusMessage = resumeMsg;
+                    }
+                    _logger.LogInformation(resumeMsg);
+                    if (_discordService != null)
+                    {
+                        await _discordService.LogBorrowBannedAlertAsync(
+                            config.DisCord_Hook1,
+                            config.DisCord_Hook2,
+                            config.SYMBOL,
+                            resumeMsg,
+                            assetSummary,
+                            config.Id.ToString(),
+                            resumed: true);
+                    }
+                }
+                else
+                {
+                    var stillBannedMsg =
+                        $"Buy ยัง Pause: Binance ยังไม่ให้ยืม USDT (USDT.isBorrowable=false). " +
+                        $"สาเหตุที่ pause เดิมคือ error {BinanceBorrowBannedErrorCode} Borrow is banned for this asset. " +
+                        $"สถานะสินทรัพย์: {assetSummary}. จะเช็กใหม่ทุก 2 นาที.";
+                    lock (_lockObject)
+                    {
+                        _borrowBanStatusMessage = stillBannedMsg;
+                    }
+                    _logger.LogWarning(stillBannedMsg);
+                    if (_discordService != null)
+                    {
+                        await _discordService.LogBorrowBannedAlertAsync(
+                            config.DisCord_Hook1,
+                            config.DisCord_Hook2,
+                            config.SYMBOL,
+                            stillBannedMsg,
+                            assetSummary,
+                            config.Id.ToString(),
+                            resumed: false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                var exMsg = $"Buy ยัง Pause (borrow ban): เช็ก allAssets error — {ex.Message}";
+                lock (_lockObject)
+                {
+                    _borrowBanStatusMessage = exMsg;
+                }
+                _logger.LogWarning(ex, "Failed to poll margin allAssets for borrowable status.");
+            }
+        }
+
+        /// <summary>GET /sapi/v1/margin/allAssets — returns isBorrowable map for watched assets.</summary>
+        private async Task<(bool success, Dictionary<string, bool>? statuses, string? error)> GetMarginAssetBorrowStatusAsync(DbSetting config)
+        {
+            if (_httpClientFactory == null)
+                return (false, null, "HttpClientFactory missing");
+
+            var httpClient = _httpClientFactory.CreateClient();
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{BinanceMarginBaseUrl}/sapi/v1/margin/allAssets");
+            if (!string.IsNullOrEmpty(config.API_KEY))
+                request.Headers.TryAddWithoutValidation("X-MBX-APIKEY", config.API_KEY);
+
+            var response = await httpClient.SendAsync(request);
+            var body = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode)
+                return (false, null, body ?? response.ReasonPhrase);
+
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                    return (false, null, "Unexpected allAssets response (not array)");
+
+                var watch = new HashSet<string>(BorrowWatchAssets, StringComparer.OrdinalIgnoreCase);
+                var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    var name = item.TryGetProperty("assetName", out var nameEl) ? nameEl.GetString() : null;
+                    if (string.IsNullOrEmpty(name) || !watch.Contains(name))
+                        continue;
+
+                    bool isBorrowable = false;
+                    if (item.TryGetProperty("isBorrowable", out var borrowEl))
+                    {
+                        isBorrowable = borrowEl.ValueKind switch
+                        {
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            JsonValueKind.String => bool.TryParse(borrowEl.GetString(), out var b) && b,
+                            _ => false
+                        };
+                    }
+
+                    result[name.ToUpperInvariant()] = isBorrowable;
+                }
+
+                return (true, result, null);
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"Parse allAssets failed: {ex.Message}");
+            }
         }
 
         /// <summary>Place cross margin order (buy: MARGIN_BUY, sell: AUTO_REPAY). Returns (success, orderId, executedQty, origQty, error).</summary>

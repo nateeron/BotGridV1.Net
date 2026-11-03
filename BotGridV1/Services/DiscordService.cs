@@ -433,6 +433,58 @@ namespace BotGridV1.Services
         }
 
         /// <summary>
+        /// Alert: Binance borrow banned (-3012) — buy paused / resumed after allAssets check.
+        /// </summary>
+        public async Task LogBorrowBannedAlertAsync(
+            string? webhook1,
+            string? webhook2,
+            string? symbol,
+            string message,
+            string? details = null,
+            string? configId = null,
+            bool resumed = false)
+        {
+            var fields = new Dictionary<string, string>
+            {
+                { "Reason", resumed ? "USDT isBorrowable=true — Buy resumed" : "Binance Borrow Banned (-3012)" },
+                { "Message", message }
+            };
+            if (!string.IsNullOrEmpty(symbol))
+                fields["Symbol"] = symbol;
+            if (!string.IsNullOrEmpty(details))
+                fields["Details"] = details;
+
+            var title = resumed ? "✅ Buy Resumed (Borrow OK)" : "⛔ Buy Paused (Borrow Banned)";
+            var color = resumed ? 0x2ecc71 : 0xe74c3c;
+
+            if (_alertLogService != null)
+            {
+                await _alertLogService.AddLogAsync(new AlertLog
+                {
+                    Type = resumed ? "BORROW_RESUMED" : "BORROW_BANNED",
+                    Level = resumed ? "Info" : "Error",
+                    Title = title,
+                    Message = message,
+                    Details = details,
+                    Fields = fields,
+                    Color = color,
+                    ConfigId = configId,
+                    Symbol = symbol,
+                    Timestamp = DateTime.UtcNow
+                });
+            }
+
+            await SendToAllWebhooksAsync(
+                webhook1,
+                webhook2,
+                title,
+                message,
+                color,
+                fields
+            );
+        }
+
+        /// <summary>
         /// Alert: Margin level report (e.g. level &lt;= 1.4, bot stopped).
         /// </summary>
         public async Task LogMarginLevelAlertAsync(string? webhook1, string? webhook2, decimal? marginLevel, string message, string? symbol = null, string? configId = null)

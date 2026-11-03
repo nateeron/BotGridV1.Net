@@ -732,8 +732,10 @@ namespace BotGridV1.Controllers
                 return Ok(new
                 {
                     success = true,
-                    message = "Buy pause reset successfully. Bot can buy again.",
-                    isPaused = _botWorkerService.IsBuyPausedDueToInsufficientBalance
+                    message = "Buy pause (insufficient balance) reset successfully.",
+                    isPaused = _botWorkerService.IsBuyPaused,
+                    isPausedDueToInsufficientBalance = _botWorkerService.IsBuyPausedDueToInsufficientBalance,
+                    isPausedDueToBorrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned
                 });
             }
             catch (Exception ex)
@@ -748,7 +750,36 @@ namespace BotGridV1.Controllers
         }
 
         /// <summary>
-        /// Set buy pause state (true = pause buying, false = resume)
+        /// Manually reset the buy pause caused by Binance borrow ban (-3012)
+        /// </summary>
+        [HttpPost]
+        public IActionResult ResetBorrowBanPause()
+        {
+            try
+            {
+                _botWorkerService.ResetBuyPauseDueToBorrowBanned();
+
+                return Ok(new
+                {
+                    success = true,
+                    message = "Buy pause (borrow banned) reset successfully. Bot can buy again.",
+                    isPaused = _botWorkerService.IsBuyPaused,
+                    isPausedDueToBorrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error resetting borrow-ban pause");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = ex.Message
+                });
+            }
+        }
+
+        /// <summary>
+        /// Set buy pause state (true = pause buying, false = resume — also clears borrow-ban pause)
         /// </summary>
         [HttpPost]
         public IActionResult SetBuyPauseState([FromBody] req_SetBuyPauseState req)
@@ -761,7 +792,9 @@ namespace BotGridV1.Controllers
                 {
                     success = true,
                     message = req.Pause ? "Buy logic paused." : "Buy logic resumed.",
-                    isPaused = _botWorkerService.IsBuyPausedDueToInsufficientBalance
+                    isPaused = _botWorkerService.IsBuyPaused,
+                    isPausedDueToInsufficientBalance = _botWorkerService.IsBuyPausedDueToInsufficientBalance,
+                    isPausedDueToBorrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned
                 });
             }
             catch (Exception ex)
@@ -776,20 +809,34 @@ namespace BotGridV1.Controllers
         }
 
         /// <summary>
-        /// Get the current pause status caused by insufficient balance
+        /// Get current buy-pause status (insufficient balance and/or Binance borrow banned)
         /// </summary>
         [HttpPost]
         public IActionResult GetBuyPauseStatus()
         {
             try
             {
+                var insufficient = _botWorkerService.IsBuyPausedDueToInsufficientBalance;
+                var borrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned;
+                string message;
+                if (borrowBanned && insufficient)
+                    message = "Buy paused: insufficient balance AND Binance borrow banned (-3012).";
+                else if (borrowBanned)
+                    message = _botWorkerService.BorrowBanStatusMessage
+                              ?? "Buy paused: Binance borrow banned (-3012). Checking allAssets every 2 minutes.";
+                else if (insufficient)
+                    message = "Buy logic is currently paused due to insufficient balance.";
+                else
+                    message = "Buy logic is active.";
+
                 return Ok(new
                 {
                     success = true,
-                    isPaused = _botWorkerService.IsBuyPausedDueToInsufficientBalance,
-                    message = _botWorkerService.IsBuyPausedDueToInsufficientBalance
-                        ? "Buy logic is currently paused due to insufficient balance."
-                        : "Buy logic is active."
+                    isPaused = _botWorkerService.IsBuyPaused,
+                    isPausedDueToInsufficientBalance = insufficient,
+                    isPausedDueToBorrowBanned = borrowBanned,
+                    borrowBanMessage = _botWorkerService.BorrowBanStatusMessage,
+                    message
                 });
             }
             catch (Exception ex)
