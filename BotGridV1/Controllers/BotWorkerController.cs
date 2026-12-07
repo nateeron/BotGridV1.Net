@@ -794,12 +794,47 @@ namespace BotGridV1.Controllers
                     message = req.Pause ? "Buy logic paused." : "Buy logic resumed.",
                     isPaused = _botWorkerService.IsBuyPaused,
                     isPausedDueToInsufficientBalance = _botWorkerService.IsBuyPausedDueToInsufficientBalance,
-                    isPausedDueToBorrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned
+                    isPausedDueToBorrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned,
+                    isPauseLocked = _botWorkerService.IsBuyPauseLocked
                 });
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error setting buy pause state");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = ex.Message
+                });
+            }
+        }
+
+        /// <summary>
+        /// Lock buy-pause so a successful sell will NOT auto-resume buy (pause stays true).
+        /// Lock=false returns to normal: sell can set pause=false again.
+        /// Does not change pause itself — use with SetBuyPauseState.
+        /// </summary>
+        [HttpPost]
+        public IActionResult SetBuyPauseLock([FromBody] req_SetBuyPauseLock req)
+        {
+            try
+            {
+                _botWorkerService.SetBuyPauseLock(req.Lock);
+
+                return Ok(new
+                {
+                    success = true,
+                    message = req.Lock
+                        ? "Buy pause LOCKED: sell will not auto-resume buy."
+                        : "Buy pause UNLOCKED: sell can auto-resume buy.",
+                    isPaused = _botWorkerService.IsBuyPaused,
+                    isPausedDueToInsufficientBalance = _botWorkerService.IsBuyPausedDueToInsufficientBalance,
+                    isPauseLocked = _botWorkerService.IsBuyPauseLocked
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error setting buy pause lock");
                 return StatusCode(500, new
                 {
                     success = false,
@@ -818,12 +853,15 @@ namespace BotGridV1.Controllers
             {
                 var insufficient = _botWorkerService.IsBuyPausedDueToInsufficientBalance;
                 var borrowBanned = _botWorkerService.IsBuyPausedDueToBorrowBanned;
+                var pauseLocked = _botWorkerService.IsBuyPauseLocked;
                 string message;
                 if (borrowBanned && insufficient)
                     message = "Buy paused: insufficient balance AND Binance borrow banned (-3012).";
                 else if (borrowBanned)
                     message = _botWorkerService.BorrowBanStatusMessage
                               ?? "Buy paused: Binance borrow banned (-3012). Checking allAssets every 2 minutes.";
+                else if (insufficient && pauseLocked)
+                    message = "Buy paused (locked): will stay paused even after sell until unlock + resume.";
                 else if (insufficient)
                     message = "Buy logic is currently paused due to insufficient balance.";
                 else
@@ -835,6 +873,7 @@ namespace BotGridV1.Controllers
                     isPaused = _botWorkerService.IsBuyPaused,
                     isPausedDueToInsufficientBalance = insufficient,
                     isPausedDueToBorrowBanned = borrowBanned,
+                    isPauseLocked = pauseLocked,
                     borrowBanMessage = _botWorkerService.BorrowBanStatusMessage,
                     message
                 });
@@ -966,5 +1005,10 @@ namespace BotGridV1.Controllers
     public class req_SetBuyPauseState
     {
         public bool Pause { get; set; }
+    }
+
+    public class req_SetBuyPauseLock
+    {
+        public bool Lock { get; set; }
     }
 }

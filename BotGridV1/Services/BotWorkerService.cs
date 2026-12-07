@@ -37,6 +37,7 @@ namespace BotGridV1.Services
         private DbSetting? _currentConfig;
         private bool _pauseBuyDueToInsufficientBalance = false; // Skip buy until a sell succeeds
         private bool _pauseBuyDueToBorrowBanned = false; // Skip buy until Binance allows borrow (error -3012)
+        private bool _buyPauseLocked = false; // When true, sell must NOT auto-clear buy pause
         private bool _hasLoggedMarginLevelPause = false; // Log "Buy paused: Margin level" only once per pause
         private DateTime _lastBorrowableCheckUtc = DateTime.MinValue;
         private string? _borrowBanStatusMessage = null;
@@ -88,6 +89,18 @@ namespace BotGridV1.Services
                 lock (_lockObject)
                 {
                     return _pauseBuyDueToInsufficientBalance || _pauseBuyDueToBorrowBanned;
+                }
+            }
+        }
+
+        /// <summary>When locked, successful sell will not auto-set buy pause to false.</summary>
+        public bool IsBuyPauseLocked
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _buyPauseLocked;
                 }
             }
         }
@@ -169,6 +182,24 @@ namespace BotGridV1.Services
             {
                 _logger.LogInformation("Buy logic manually resumed.");
             }
+        }
+
+        /// <summary>
+        /// Lock/unlock buy-pause auto-resume after sell.
+        /// Lock=true: sell จะไม่ปลด pause อัตโนมัติ. Lock=false: กลับไปพฤติกรรมเดิม (ขายแล้วปลด pause ได้).
+        /// ไม่เปลี่ยนค่า pause เอง — ใช้คู่กับ SetBuyPauseState.
+        /// </summary>
+        public void SetBuyPauseLock(bool locked)
+        {
+            lock (_lockObject)
+            {
+                _buyPauseLocked = locked;
+            }
+
+            if (locked)
+                _logger.LogWarning("Buy pause LOCKED: sell will NOT auto-resume buy.");
+            else
+                _logger.LogInformation("Buy pause UNLOCKED: sell can auto-resume buy again.");
         }
 
         #region Start Stop
@@ -1306,12 +1337,22 @@ namespace BotGridV1.Services
 
                             if (_pauseBuyDueToInsufficientBalance)
                             {
+                                bool resumed = false;
                                 lock (_lockObject)
                                 {
-                                    _pauseBuyDueToInsufficientBalance = false;
-                                    _hasLoggedMarginLevelPause = false;
+                                    if (_buyPauseLocked)
+                                    {
+                                        _logger.LogInformation("Sell completed but buy pause stays ON (pause lock is active).");
+                                    }
+                                    else
+                                    {
+                                        _pauseBuyDueToInsufficientBalance = false;
+                                        _hasLoggedMarginLevelPause = false;
+                                        resumed = true;
+                                    }
                                 }
-                                _logger.LogInformation("Buy logic resumed: A sell completed after insufficient balance pause.");
+                                if (resumed)
+                                    _logger.LogInformation("Buy logic resumed: A sell completed after insufficient balance pause.");
                             }
 
                             if (_discordService != null)
@@ -1661,8 +1702,15 @@ namespace BotGridV1.Services
                     {
                         lock (_lockObject)
                         {
-                            _pauseBuyDueToInsufficientBalance = false;
-                            _hasLoggedMarginLevelPause = false;
+                            if (_buyPauseLocked)
+                            {
+                                _logger.LogInformation("Force-sold completed but buy pause stays ON (pause lock is active).");
+                            }
+                            else
+                            {
+                                _pauseBuyDueToInsufficientBalance = false;
+                                _hasLoggedMarginLevelPause = false;
+                            }
                         }
                     }
 
