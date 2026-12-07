@@ -38,6 +38,8 @@ namespace BotGridV1.Services
         private bool _pauseBuyDueToInsufficientBalance = false; // Skip buy until a sell succeeds
         private bool _pauseBuyDueToBorrowBanned = false; // Skip buy until Binance allows borrow (error -3012)
         private bool _buyPauseLocked = false; // When true, sell must NOT auto-clear buy pause
+        private decimal? _stopBuyBelowPrice = null; // If current price < this, do not open Buy
+        private bool _hasLoggedStopBuyBelow = false; // Log stop-buy-below only once until price recovers
         private bool _hasLoggedMarginLevelPause = false; // Log "Buy paused: Margin level" only once per pause
         private DateTime _lastBorrowableCheckUtc = DateTime.MinValue;
         private string? _borrowBanStatusMessage = null;
@@ -101,6 +103,18 @@ namespace BotGridV1.Services
                 lock (_lockObject)
                 {
                     return _buyPauseLocked;
+                }
+            }
+        }
+
+        /// <summary>Price floor: if market price is below this value, Buy is blocked. null = disabled.</summary>
+        public decimal? StopBuyBelowPrice
+        {
+            get
+            {
+                lock (_lockObject)
+                {
+                    return _stopBuyBelowPrice;
                 }
             }
         }
@@ -200,6 +214,32 @@ namespace BotGridV1.Services
                 _logger.LogWarning("Buy pause LOCKED: sell will NOT auto-resume buy.");
             else
                 _logger.LogInformation("Buy pause UNLOCKED: sell can auto-resume buy again.");
+        }
+
+        /// <summary>
+        /// Set price zone that blocks Buy when market price is below the value.
+        /// Pass null or &lt;= 0 to clear/disable.
+        /// </summary>
+        public void SetStopBuyBelowPrice(decimal? price)
+        {
+            lock (_lockObject)
+            {
+                if (!price.HasValue || price.Value <= 0)
+                {
+                    _stopBuyBelowPrice = null;
+                    _hasLoggedStopBuyBelow = false;
+                }
+                else
+                {
+                    _stopBuyBelowPrice = price.Value;
+                    _hasLoggedStopBuyBelow = false;
+                }
+            }
+
+            if (_stopBuyBelowPrice.HasValue)
+                _logger.LogWarning("Stop-buy-below set to {Price}. No Buy when price < {Price}.", _stopBuyBelowPrice.Value, _stopBuyBelowPrice.Value);
+            else
+                _logger.LogInformation("Stop-buy-below cleared. Buy zone restriction disabled.");
         }
 
         #region Start Stop
@@ -621,6 +661,32 @@ namespace BotGridV1.Services
                     shouldCheckBuy = false;
                 }
 
+                // Price zone: if market price < StopBuyBelowPrice → do not open Buy
+                if (shouldCheckBuy && _stopBuyBelowPrice.HasValue && _stopBuyBelowPrice.Value > 0)
+                {
+                    if (currentPrice < _stopBuyBelowPrice.Value)
+                    {
+                        if (!_hasLoggedStopBuyBelow)
+                        {
+                            _hasLoggedStopBuyBelow = true;
+                            _logger.LogWarning(
+                                "Buy blocked by stop-buy-below zone: price {Price} < {Floor}. No buy until price >= {Floor}.",
+                                currentPrice,
+                                _stopBuyBelowPrice.Value,
+                                _stopBuyBelowPrice.Value);
+                        }
+                        shouldCheckBuy = false;
+                    }
+                    else if (_hasLoggedStopBuyBelow)
+                    {
+                        _hasLoggedStopBuyBelow = false;
+                        _logger.LogInformation(
+                            "Buy zone cleared: price {Price} >= stop-buy-below {Floor}. Buy allowed again.",
+                            currentPrice,
+                            _stopBuyBelowPrice.Value);
+                    }
+                }
+
                 // Before buy: require Margin Level >= _MaxMaginLeavel_To_Stop (e.g. 2.5); else pause buy
                 if (shouldCheckBuy && config.UseMarginCross)
                 {
@@ -715,6 +781,16 @@ namespace BotGridV1.Services
                 // ถ้าเราไม่ได้ lock ให้ return ทันที
                 if (!buyLockAcquired)
                 {
+                    return;
+                }
+
+                // Safety: block buy when price is below stop-buy-below zone
+                if (_stopBuyBelowPrice.HasValue && _stopBuyBelowPrice.Value > 0 && currentPrice < _stopBuyBelowPrice.Value)
+                {
+                    _logger.LogDebug(
+                        "CheckAndBuyAsync blocked: price {Price} < stop-buy-below {Floor}",
+                        currentPrice,
+                        _stopBuyBelowPrice.Value);
                     return;
                 }
 

@@ -875,12 +875,73 @@ namespace BotGridV1.Controllers
                     isPausedDueToBorrowBanned = borrowBanned,
                     isPauseLocked = pauseLocked,
                     borrowBanMessage = _botWorkerService.BorrowBanStatusMessage,
+                    stopBuyBelowPrice = _botWorkerService.StopBuyBelowPrice,
                     message
                 });
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error getting buy pause status");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = ex.Message
+                });
+            }
+        }
+
+        /// <summary>
+        /// Set/clear price zone that blocks Buy when market price is below the value.
+        /// Body: { "price": 1.85 } or { "price": null } to clear.
+        /// </summary>
+        [HttpPost]
+        public IActionResult SetStopBuyBelowPrice([FromBody] req_SetStopBuyBelowPrice req)
+        {
+            try
+            {
+                _botWorkerService.SetStopBuyBelowPrice(req?.Price);
+                var price = _botWorkerService.StopBuyBelowPrice;
+                return Ok(new
+                {
+                    success = true,
+                    stopBuyBelowPrice = price,
+                    enabled = price.HasValue,
+                    message = price.HasValue
+                        ? $"Stop-buy-below set to {price.Value}. No Buy when price < {price.Value}."
+                        : "Stop-buy-below cleared. Buy zone restriction disabled."
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error setting stop-buy-below price");
+                return StatusCode(500, new
+                {
+                    success = false,
+                    message = ex.Message
+                });
+            }
+        }
+
+        /// <summary>Get current stop-buy-below price zone.</summary>
+        [HttpPost]
+        public IActionResult GetStopBuyBelowPrice()
+        {
+            try
+            {
+                var price = _botWorkerService.StopBuyBelowPrice;
+                return Ok(new
+                {
+                    success = true,
+                    stopBuyBelowPrice = price,
+                    enabled = price.HasValue,
+                    message = price.HasValue
+                        ? $"Buy blocked when price < {price.Value}."
+                        : "Stop-buy-below is not set."
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error getting stop-buy-below price");
                 return StatusCode(500, new
                 {
                     success = false,
@@ -1010,5 +1071,11 @@ namespace BotGridV1.Controllers
     public class req_SetBuyPauseLock
     {
         public bool Lock { get; set; }
+    }
+
+    public class req_SetStopBuyBelowPrice
+    {
+        /// <summary>Price floor for Buy. null or &lt;= 0 clears the zone.</summary>
+        public decimal? Price { get; set; }
     }
 }
